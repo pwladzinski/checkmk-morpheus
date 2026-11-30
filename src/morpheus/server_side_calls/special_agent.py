@@ -2,13 +2,31 @@
 # Copyright (c) 2026 Pawel Wladzinski <pawel.wladzinski@vayana.pl>
 from cmk.server_side_calls.v1 import SpecialAgentConfig, SpecialAgentCommand, noop_parser
 
+try:
+    from cmk.password_store.v1_unstable import dereference_secret as _dereference_secret
+except ImportError:
+    _SAFE_REFERENCES = False
+else:
+    _SAFE_REFERENCES = True
+
+
+def secret_argument(name, value):
+    # 2.5 has the public password-store API. Keep the documented 2.4 transport
+    # on 2.4 sites; a distributed remote uses its own installed runtime.
+    return [name + '-id', value] if _SAFE_REFERENCES else [name, value.unsafe()]
+
 
 def commands(params, host_config):
-    args = ['--url', params['url'], '--token', params['token'].unsafe(),
+    args = ['--url', params['url'], *secret_argument('--token', params['token']),
             '--source-host', host_config.name,
             '--name-mode', params.get('name_mode', 'id'),
             '--prefix', params.get('prefix', 'morpheus-vm-'),
             '--timeout', str(params.get('timeout', 20))]
+    if oauth := params.get('oauth_refresh'):
+        args.extend(secret_argument('--refresh-token', oauth['refresh_token']))
+        args.extend(['--client-id', oauth.get('client_id', 'morph-api')])
+        if oauth.get('client_secret') is not None:
+            args.extend(secret_argument('--client-secret', oauth['client_secret']))
     if params.get('skip_infrastructure'):
         args.append('--skip-infrastructure')
     if params.get('hardware_details'):

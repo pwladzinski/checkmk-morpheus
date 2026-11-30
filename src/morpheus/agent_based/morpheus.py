@@ -13,6 +13,7 @@ def parse(string_table):
     return json.loads(''.join(row[0] for row in string_table if row))
 
 agent_section_morpheus_api = AgentSection(name='morpheus_api', parse_function=parse)
+agent_section_morpheus_auth = AgentSection(name='morpheus_auth', parse_function=parse)
 agent_section_morpheus_platform = AgentSection(name='morpheus_platform', parse_function=parse)
 agent_section_morpheus_clouds = AgentSection(name='morpheus_clouds', parse_function=parse)
 agent_section_morpheus_vm = AgentSection(name='morpheus_vm', parse_function=parse)
@@ -81,6 +82,40 @@ def check_api(section):
 
 check_plugin_morpheus_api = CheckPlugin(name='morpheus_api', service_name='Morpheus API',
     discovery_function=discover_single, check_function=check_api)
+
+
+def discover_auth(section):
+    if section.get('mode') == 'oauth_refresh':
+        yield Service()
+
+
+def check_auth(section):
+    state = {'ok': State.OK, 'warning': State.WARN, 'critical': State.CRIT}.get(section.get('status'), State.UNKNOWN)
+    yield Result(state=state, summary=section.get('message') or 'Invalid OAuth authentication status')
+    expires = section.get('expires_at')
+    now = datetime.now(timezone.utc).timestamp()
+    if number(expires):
+        remaining = expires - now
+        yield Result(state=State.CRIT if remaining <= 0 else State.OK,
+                     summary=f'Access token valid for {max(0, remaining) / 86400:.2f} days')
+    for field, label in (('last_refresh', 'Last successful refresh'), ('next_refresh', 'Next scheduled refresh'),
+                         ('retry_at', 'Next refresh retry')):
+        if number(section.get(field)) and section[field] > 0:
+            try:
+                when = datetime.fromtimestamp(section[field], timezone.utc).isoformat()
+            except (ValueError, OverflowError, OSError):
+                continue
+            yield Result(state=State.OK, notice=label + ': ' + when)
+    rotation = section.get('rotation')
+    text = {'rotated': 'Morpheus returned a new refresh token; it was saved locally',
+            'unchanged': 'Morpheus reused the refresh token; its expiration is not exposed',
+            'not_returned': 'Morpheus omitted a refresh token; the previous value is retained',
+            'not_observed': 'No successful refresh has been observed yet'}.get(rotation, 'Not reported')
+    yield Result(state=State.OK, notice='Refresh token rotation: ' + text)
+
+
+check_plugin_morpheus_auth = CheckPlugin(name='morpheus_auth', service_name='Morpheus Authentication',
+    discovery_function=discover_auth, check_function=check_auth)
 
 
 COMPONENTS = ('cpu', 'memory', 'threads', 'database', 'storage', 'elastic', 'rabbit')

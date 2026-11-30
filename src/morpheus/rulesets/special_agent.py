@@ -15,6 +15,22 @@ def form():
             custom_validate=(validators.LengthInRange(min_value=9),))),
         'token': DictElement(required=True, parameter_form=Password(
             title=Title('API bearer token'), migrate=migrate_to_password)),
+        'oauth_refresh': DictElement(parameter_form=Dictionary(
+            title=Title('Automatically renew API tokens (OAuth refresh token)'),
+            help_text=Help('Enter a matching access/refresh token pair from the same Morpheus API key. '
+                           'The polling site saves the rotated credentials privately and renews at least daily. '
+                           'Does not require access to OAuth client administration. '
+                           'Expired/revoked refresh tokens still require a new pair.'),
+            elements={
+                'refresh_token': DictElement(required=True, parameter_form=Password(
+                    title=Title('Initial refresh token'), migrate=migrate_to_password)),
+                'client_id': DictElement(required=True, parameter_form=String(
+                    title=Title('OAuth client ID'), prefill=DefaultValue('morph-api'),
+                    custom_validate=(validators.LengthInRange(min_value=1, max_value=200),))),
+                'client_secret': DictElement(parameter_form=Password(
+                    title=Title('OAuth client secret (only if required by the client)'),
+                    migrate=migrate_to_password)),
+            })),
         'insecure': DictElement(parameter_form=BooleanChoice(
             title=Title('Disable TLS certificate verification'), label=Label('Accept self-signed/untrusted certificate'))),
         'skip_infrastructure': DictElement(parameter_form=BooleanChoice(

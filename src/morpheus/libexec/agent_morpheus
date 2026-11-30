@@ -19,8 +19,12 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, build_opener, HTTPSHandler, HTTPRedirectHandler
 
-VERSION = '1.2.0'
-BUILD_REVISION = '2026-11-20'
+# Also support running this stdlib collector directly from the source bundle.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from morpheus.lib.oauth import OAuthError, OAuthSession
+
+VERSION = '1.3.0'
+BUILD_REVISION = '2026-11-30'
 
 class CollectionError(Exception):
     pass
@@ -36,7 +40,9 @@ def numeric(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 class API:
-    def __init__(self, url, token, insecure=False, timeout=20, budget=50):
+    def __init__(self, url, token, insecure=False, timeout=20, budget=50, *,
+                 refresh_token=None, client_id='morph-api', client_secret=None,
+                 oauth_state_dir=None):
         parsed = urlsplit(url)
         if parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.path not in ('', '/'):
             raise CollectionError('URL must be https://hostname[:port] without path or credentials')
@@ -50,27 +56,43 @@ class API:
         self.timeout, self.deadline = timeout, time.monotonic() + budget
         context = ssl._create_unverified_context() if insecure else ssl.create_default_context()
         self.opener = build_opener(NoRedirect(), HTTPSHandler(context=context))
+        self.auth = (OAuthSession(self.url, token, refresh_token, self.opener,
+                                 timeout=timeout, deadline=self.deadline, client_id=client_id,
+                                 client_secret=client_secret, state_directory=oauth_state_dir)
+                     if refresh_token is not None else None)
+        self._oauth_recovery_used = False
 
     def get(self, endpoint, **query):
-        remaining = self.deadline - time.monotonic()
-        if remaining <= 0:
-            raise CollectionError('Collection time budget exceeded')
         path = '/api/' + endpoint
-        req = Request(self.url + path + ('?' + urlencode(query) if query else ''),
-                      headers={'Authorization': 'Bearer ' + self.token, 'Accept': 'application/json'})
-        try:
-            with self.opener.open(req, timeout=min(self.timeout, remaining)) as response:
-                # Bound memory even for a malfunctioning endpoint.
-                raw = response.read(32 * 1024 * 1024 + 1)
-                if len(raw) > 32 * 1024 * 1024:
-                    raise CollectionError(path + ': response exceeds 32 MiB')
-                obj = json.loads(raw)
-        except HTTPError as exc:
-            raise CollectionError(f'{path}: HTTP {exc.code} (check token, permissions or URL)') from None
-        except (URLError, TimeoutError, OSError):
-            raise CollectionError(path + ': connection/TLS/timeout failure') from None
-        except (ValueError, UnicodeError):
-            raise CollectionError(path + ': invalid JSON') from None
+        token = self.auth.token() if self.auth is not None else self.token
+        for attempt in range(2):
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                raise CollectionError('Collection time budget exceeded')
+            req = Request(self.url + path + ('?' + urlencode(query) if query else ''),
+                          headers={'Authorization': 'Bearer ' + token, 'Accept': 'application/json'})
+            try:
+                with self.opener.open(req, timeout=min(self.timeout, remaining)) as response:
+                    # Bound memory even for a malfunctioning endpoint.
+                    raw = response.read(32 * 1024 * 1024 + 1)
+                    if len(raw) > 32 * 1024 * 1024:
+                        raise CollectionError(path + ': response exceeds 32 MiB')
+                    obj = json.loads(raw)
+                break
+            except HTTPError as exc:
+                if (exc.code == 401 and self.auth is not None and attempt == 0
+                        and not self._oauth_recovery_used):
+                    self._oauth_recovery_used = True
+                    token = self.auth.token(rejected_token=token)
+                    continue
+                if exc.code == 401 and self.auth is not None:
+                    self.auth.failure = 'Morpheus rejected access after the permitted refresh retry (HTTP 401)'
+                # In particular, never refresh on HTTP 403 or license errors.
+                raise CollectionError(f'{path}: HTTP {exc.code} (check token, permissions or URL)') from None
+            except (URLError, TimeoutError, OSError):
+                raise CollectionError(path + ': connection/TLS/timeout failure') from None
+            except (ValueError, UnicodeError):
+                raise CollectionError(path + ': invalid JSON') from None
         if not isinstance(obj, dict) or obj.get('success') is False:
             raise CollectionError(path + ': API reported failure or invalid object')
         return obj
@@ -623,6 +645,8 @@ def section(name, value):
 
 def render(data, duration):
     out = section('morpheus_api', {'success': True, 'version': VERSION, 'revision': BUILD_REVISION, 'vm_count': len(data['vms']), 'cloud_count': len(data['clouds']), 'duration': duration})
+    if data.get('authentication'):
+        out += section('morpheus_auth', data['authentication'])
     out += section('morpheus_platform', data['health'])
     out += section('morpheus_clouds', data['clouds'])
     if data.get('infrastructure'):
@@ -647,12 +671,43 @@ def render(data, duration):
         out += '<<<<>>>>\n'
     return out
 
+def read_secret(args, name):
+    reference = getattr(args, name + '_id', None)
+    if reference is not None:
+        try:
+            from cmk.password_store.v1_unstable import dereference_secret
+            return dereference_secret(reference).reveal()
+        except Exception:
+            raise CollectionError('Cannot resolve the Checkmk password-store reference; check the site login environment') from None
+    if (filename := getattr(args, name + '_file', None)) is not None:
+        try:
+            with open(filename, encoding='utf-8') as source:
+                value = source.read(8193)
+            if len(value) > 8192:
+                raise CollectionError('Credential file exceeds the supported size')
+            return value.strip()
+        except OSError:
+            raise CollectionError('Cannot read the credential file') from None
+    return getattr(args, name, None)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--url', required=True)
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument('--token')
     group.add_argument('--token-file')
+    group.add_argument('--token-id')
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument('--refresh-token')
+    group.add_argument('--refresh-token-file')
+    group.add_argument('--refresh-token-id')
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument('--client-secret')
+    group.add_argument('--client-secret-file')
+    group.add_argument('--client-secret-id')
+    parser.add_argument('--client-id', default='morph-api')
+    parser.add_argument('--oauth-state-dir')
     parser.add_argument('--insecure', action='store_true')
     parser.add_argument('--skip-infrastructure', action='store_true')
     parser.add_argument('--hardware-details', action='store_true')
@@ -665,27 +720,38 @@ def main():
     parser.add_argument('--source-host', default='')
     args = parser.parse_args()
     started = time.monotonic()
+    api = None
     try:
         if args.timeout < 1:
             raise CollectionError('Timeout must be positive')
-        if args.token_file:
-            with open(args.token_file, encoding='utf-8') as f:
-                token = f.read(8192).strip()
-        else:
-            token = args.token
         # Where installed, suppress credentials from the process title early.
         try:
             import setproctitle
             setproctitle.setproctitle('agent_morpheus')
         except ImportError:
             pass
+        token = read_secret(args, 'token')
+        refresh_token = read_secret(args, 'refresh_token')
+        client_secret = read_secret(args, 'client_secret')
+        if refresh_token is None and (client_secret is not None or args.oauth_state_dir is not None):
+            raise CollectionError('OAuth client secret/state directory requires a refresh token')
         features = {name: getattr(args, 'collect_' + name) for name in ('snapshots', 'volumes', 'virtual_switches', 'alarms', 'license')}
-        data = collect(API(args.url, token, args.insecure, args.timeout), args.zone_id, args.name_mode, args.prefix, args.source_host, args.skip_infrastructure, args.hardware_details, features)
+        oauth = {} if refresh_token is None else {
+            'refresh_token': refresh_token, 'client_id': args.client_id,
+            'client_secret': client_secret, 'oauth_state_dir': args.oauth_state_dir}
+        api = API(args.url, token, args.insecure, args.timeout, **oauth)
+        data = collect(api, args.zone_id, args.name_mode, args.prefix, args.source_host, args.skip_infrastructure, args.hardware_details, features)
+        if getattr(api, 'auth', None) is not None:
+            data['authentication'] = api.auth.diagnostics()
         print(render(data, time.monotonic() - started), end='')
-    except (CollectionError, OSError) as exc:
+    except (CollectionError, OAuthError, OSError) as exc:
         # No raw response bodies, credentials or traceback on normal failures.
-        message = str(exc) if isinstance(exc, CollectionError) else 'Cannot read token file'
+        message = str(exc) if isinstance(exc, (CollectionError, OAuthError)) else 'Cannot access collector state'
         print(section('morpheus_api', {'success': False, 'message': message}), end='')
+        if getattr(api, 'auth', None) is not None:
+            if isinstance(exc, OAuthError):
+                api.auth.failure = message
+            print(section('morpheus_auth', api.auth.diagnostics()), end='')
         print('Morpheus collection failed: ' + message, file=sys.stderr)
         return 1
     except Exception:
