@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.3.0 — 2026-11-30
+
+- Add opt-in OAuth renewal using a matching access/refresh token pair and `POST /oauth/token`; OAuth-client management and `/api/clients` are not required.
+- Renew on initialization, before access-token expiry and at most daily between successful polls. On a data GET returning 401, renew and retry the GET once; never renew because of 403 or license denial.
+- Persist the rolling pair on the polling site with private ownership/modes, per-session process locks, atomic updates, directory/file fsync and a recoverable pending journal. Configuration retains the bootstrap pair; rotations do not change metric/hardware cache identities.
+- Coalesce competing refreshes on one site. Isolate state by appliance, client and bootstrap credentials. Preserve still-valid access on transient refresh failures, warn and retry after five minutes; fail explicitly when access is unusable.
+- Add the Morpheus Authentication service with expiry, last/next refresh and provider rotation details. Preserve static-token configuration and all existing service/metric identities and thresholds.
+- Use public Checkmk 2.5 password-store references for bootstrap access, refresh and optional client-secret values. Preserve the documented 2.4 argument transport and file-based CLI inputs.
+- Add OAuth unit/process-lock regressions and local HTTPS-provider integration tests. Document distributed-state ownership, backup/recovery, provider rotation limits and CMC activation without a full site restart.
+- Keep minimum Checkmk `2.4.0`, exclusive Until Version `2.5.0p99`, maintainer and GPL-2.0-only license.
+
 ## 1.2.0 — 2026-11-19, revised 2026-11-20
 
 - Support the public plugin APIs of Checkmk 2.4 and 2.5. Set manifest minimum to `2.4.0` and Until Version to `2.5.0p99` (exclusive, as defined by Checkmk).
