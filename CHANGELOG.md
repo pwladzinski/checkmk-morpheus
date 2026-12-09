@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased (planned 1.4.0, after 1.3.0)
+
+- Add `tools/morpheus_fc_probe.py`, a bounded GET-only diagnostic for per-host FC/storage evidence, with regression tests. The tool is not installed by the MKP and the package contents are unchanged.
+- Document the per-host FC/storage coverage gap and the public API sources reviewed in `docs/FC_STORAGE_INVESTIGATION.md`.
+
 ## 1.3.0 — 2026-11-30
 
 - Add opt-in OAuth renewal using a matching access/refresh token pair and `POST /oauth/token`; OAuth-client management and `/api/clients` are not required.
